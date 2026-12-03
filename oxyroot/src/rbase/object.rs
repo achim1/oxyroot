@@ -12,7 +12,7 @@ pub(crate) struct Object {
 }
 
 impl Object {
-    fn test_bits(&self, bits: u32) -> bool {
+    pub(crate) fn test_bits(&self, bits: u32) -> bool {
         self.bits & bits != 0
     }
 }

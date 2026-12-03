@@ -72,6 +72,15 @@ impl RVersioner for Leaf {
 }
 
 impl Leaf {
+    pub(crate) fn new_object(name: &str) -> Self {
+        let leaf = TLeaf::default()
+            .with_etype(0)
+            .with_name(name.to_owned())
+            .with_title(name.to_owned())
+            .with_len(1);
+        Self::Element(LeafElement::new(leaf))
+    }
+
     pub(crate) fn new<T: 'static + Marshaler>(b: &TBranch) -> Self {
         let tys = type_name::<T>();
 

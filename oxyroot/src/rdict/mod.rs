@@ -262,6 +262,10 @@ impl StreamerInfo {
         self.clsver
     }
 
+    pub(crate) fn checksum(&self) -> u32 {
+        self.chksum
+    }
+
     pub(crate) fn new_from_streamerq(name: String, elems: Vec<Streamer>) -> Self {
         let mut s = StreamerInfo::default();
         s.named = s.named.with_name(name);
@@ -286,11 +290,11 @@ impl Unmarshaler for StreamerInfo {
     fn unmarshal(&mut self, r: &mut RBuffer) -> crate::rbytes::Result<()> {
         let hdr = r.read_header(self.class())?;
 
-        if hdr.vers > rvers::STREAMER_INFO {
+        if hdr.vers > rvers::STREAMER_INFO_READ_MAX {
             return Err(crate::rbytes::Error::VersionTooHigh {
                 class: self.class().into(),
                 version_read: hdr.vers,
-                max_expected: rvers::STREAMER_INFO,
+                max_expected: rvers::STREAMER_INFO_READ_MAX,
             });
         }
 
@@ -559,6 +563,7 @@ impl root::traits::Named for StreamerElement {
 
 impl Unmarshaler for StreamerElement {
     fn unmarshal(&mut self, r: &mut RBuffer) -> crate::rbytes::Result<()> {
+        const HAS_RANGE: u32 = 1 << 6;
         let hdr = r.read_header(self.class())?;
 
         if hdr.vers > rvers::STREAMER_ELEMENT {
@@ -594,20 +599,14 @@ impl Unmarshaler for StreamerElement {
             }
         }
 
-        match hdr.vers.cmp(&3) {
-            Ordering::Less => {
-                self.xmin = 0.;
-                self.xmax = 0.;
-                self.factor = 0.;
+        (self.xmin, self.xmax, self.factor) = match hdr.vers.cmp(&3) {
+            Ordering::Equal => (r.read_f64()?, r.read_f64()?, r.read_f64()?),
+            // ROOT uses kHasRange to distinguish range metadata from ordinary comments.
+            Ordering::Greater if self.named.obj.test_bits(HAS_RANGE) => {
+                streamer_types::get_range(self.title())
             }
-            Ordering::Equal => {
-                self.xmin = r.read_f64()?;
-                todo!()
-            }
-            Ordering::Greater => {
-                (self.xmin, self.xmax, self.factor) = streamer_types::get_range(self.title());
-            }
-        }
+            _ => (0., 0., 0.),
+        };
 
         r.check_header(&hdr)?;
 
@@ -718,6 +717,63 @@ mod error;
 
 use crate::rdict::streamers::db::{streamer_info, ID};
 pub use error::Error;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_streamer_info_v10_with_the_v9_layout() -> rbytes::Result<()> {
+        let mut buffer = WBuffer::new(0);
+        buffer.write_u8(0)?;
+        buffer.write_object(&StreamerInfo::new("Example", 42, 3))?;
+
+        // Bytes 4 and 5 of the object header store the streamer record version.
+        let mut bytes = buffer.p()[1..].to_vec();
+        assert_eq!(&bytes[4..6], &9i16.to_be_bytes());
+        bytes[4..6].copy_from_slice(&10i16.to_be_bytes());
+
+        let mut reader = RBuffer::new(&bytes, 0);
+        let info: StreamerInfo = reader.read_object_into()?;
+        assert_eq!(info.name(), "Example");
+        assert_eq!(info.chksum, 42);
+        assert_eq!(info.clsver(), 3);
+        assert!(reader.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn streamer_range_requires_the_range_bit() -> rbytes::Result<()> {
+        for (bits, title, expected) in [
+            (0u32, "density [mass/volume]", (0., 0., 0.)),
+            (0, "ordinary comment [-1,1,12]", (0., 0., 0.)),
+            (1 << 6, "measurement [n][-1,1,12]", (-1., 1., 2048.)),
+        ] {
+            let mut object_bytes = [0; 10];
+            object_bytes[1] = 1; // TObject version
+            object_bytes[6..].copy_from_slice(&bits.to_be_bytes());
+            let named = rbase::Named {
+                obj: RBuffer::new(&object_bytes, 0).read_object_into()?,
+                name: "value".to_owned(),
+                title: title.to_owned(),
+            };
+            let element = StreamerElement {
+                named,
+                etype: Enum::Named(EnumNamed::Double),
+                ename: "double".to_owned(),
+                ..Default::default()
+            };
+
+            let mut buffer = WBuffer::new(0);
+            buffer.write_u8(0)?;
+            buffer.write_object(&element)?;
+            let element: StreamerElement =
+                RBuffer::new(&buffer.p()[1..], 0).read_object_into()?;
+            assert_eq!((element.xmin, element.xmax, element.factor), expected);
+        }
+        Ok(())
+    }
+}
 use streamers::streamer_types;
 use streamers::streamer_types::{
     StreamerBase, StreamerBasicPointer, StreamerBasicType, StreamerObject, StreamerObjectAny,

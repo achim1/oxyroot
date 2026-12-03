@@ -101,6 +101,7 @@ pub(crate) enum RBufferRefsItem {
 pub struct RBuffer<'a> {
     r: Rbuff<'a>,
     offset: u32,
+    basket_offset: Option<u32>,
     // sictx: Option<&'a dyn StreamerInfoContext>,
     refs: HashMap<i64, RBufferRefsItem>,
     skip_header: Option<i32>,
@@ -131,6 +132,15 @@ impl<'a> RBuffer<'a> {
 
     pub fn pos(&self) -> i64 {
         self.r.c as i64 + self.offset as i64
+    }
+
+    /// Current position relative to the basket key, when the branch supplied an entry offset.
+    pub fn basket_position(&self) -> Option<i64> {
+        self.basket_offset.map(|offset| self.r.c as i64 + i64::from(offset))
+    }
+
+    pub(crate) fn set_basket_offset(&mut self, offset: u32) {
+        self.basket_offset = Some(offset);
     }
 
     pub fn set_pos(&mut self, pos: i64) {

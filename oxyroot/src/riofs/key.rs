@@ -1,7 +1,6 @@
 use crate::rbytes::rbuffer::RBuffer;
 use crate::rbytes::wbuffer::WBuffer;
 use crate::rbytes::{Marshaler, StreamerInfoContext, Unmarshaler};
-use crate::riofs::consts::kStartBigFile;
 use crate::riofs::dir::TDirectoryFile;
 use crate::riofs::file::{RootFileReader, RootFileWriter};
 use crate::riofs::utils::datetime_to_u32;
@@ -80,6 +79,65 @@ impl Default for Key {
     }
 }
 
+impl Key {
+    /// Relocate a self-contained object while keeping the key-relative payload offsets.
+    pub(crate) fn copy_payload_to(
+        &self,
+        source: &mut RootFileReader,
+        destination: &mut RootFile,
+    ) -> Result<Self> {
+        // Keep the original compressed blocks and the key length. Internal
+        // object references are expressed relative to that length.
+        let size = u64::try_from(self.n_bytes - self.key_len)
+            .map_err(|_| std::io::Error::other("Invalid copied key length"))?;
+        let payload = source.read_at(self.seek_key as u64 + self.key_len as u64, size)?;
+        self.relocate(source, destination, payload)
+    }
+
+    /// Relocate a record with its original payload, or an uncompressed payload
+    /// of identical object length whose internal offsets have been updated.
+    pub(crate) fn relocate(
+        &self,
+        source: &mut RootFileReader,
+        destination: &mut RootFile,
+        payload: Vec<u8>,
+    ) -> Result<Self> {
+        let mut key = self.clone();
+        key.n_bytes = key
+            .key_len
+            .checked_add(
+                i32::try_from(payload.len())
+                    .map_err(|_| std::io::Error::other("Relocated key payload is too large"))?,
+            )
+            .ok_or_else(|| std::io::Error::other("Relocated key is too large"))?;
+        key.buffer = payload;
+        key.seek_key = destination.end();
+        key.seek_pdir = destination.dir().seek_dir;
+        if key.rvers <= 1000 && key.seek_key > i64::from(i32::MAX) {
+            return Err(std::io::Error::other("Copied key requires a large-file header").into());
+        }
+        let mut header = source.read_at(
+            u64::try_from(self.seek_key)
+                .map_err(|_| std::io::Error::other("Invalid source key address"))?,
+            u64::try_from(self.key_len)
+                .map_err(|_| std::io::Error::other("Invalid source key length"))?,
+        )?;
+        let mut prefix = WBuffer::new(0);
+        key.marshal(&mut prefix)?;
+        let prefix = prefix.buffer();
+        // TBasket adds its own header between the TKey fields and the payload.
+        header
+            .get_mut(..prefix.len())
+            .ok_or_else(|| std::io::Error::other("Marshaled key exceeds original key length"))?
+            .copy_from_slice(&prefix);
+        destination.set_end(key.seek_key + i64::from(key.n_bytes))?;
+        destination.write_at(&header, key.seek_key as u64)?;
+        destination.write_at(&key.buffer, (key.seek_key + i64::from(key.key_len)) as u64)?;
+        key.buffer.clear();
+        Ok(key)
+    }
+}
+
 impl Unmarshaler for Key {
     fn unmarshal(&mut self, r: &mut RBuffer) -> crate::rbytes::Result<()> {
         let _beg = r.pos();
@@ -151,11 +209,7 @@ impl Marshaler for Key {
             // return Ok(w.pos() - beg);
         }
 
-        let rvers = if self.seek_key > kStartBigFile && self.rvers < 1000 {
-            self.rvers + 1000
-        } else {
-            self.rvers
-        };
+        let rvers = self.rvers;
 
         trace!(";KEY.marshal.{beg}.rvers:{:?}", rvers);
         w.write_i16(rvers)?;
@@ -227,15 +281,14 @@ impl Key {
             ..Default::default()
         };
         key.n_bytes = key.obj_len + key.key_len;
+        if f.is_big_file() {
+            key.rvers += 1000
+        }
         let eof = f.end();
         if obj_len > 0 {
             key.seek_key = eof;
             f.set_end(key.seek_key + key.n_bytes as i64)?;
         }
-        if f.is_big_file() {
-            key.rvers += 1000
-        }
-
         key.seek_pdir = f.dir().seek_dir;
 
         Ok(key)

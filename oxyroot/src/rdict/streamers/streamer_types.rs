@@ -9,42 +9,51 @@ use crate::{
 use log::trace;
 use num_traits::ToPrimitive;
 
-pub fn get_range(s: &str) -> (f64, f64, f64) {
-    let (xmin, xmax, factor) = (0., 0., 0.);
+pub(crate) fn get_range(title: &str) -> (f64, f64, f64) {
+    use std::f64::consts::PI;
 
-    if s.is_empty() {
-        return (xmin, xmax, factor);
+    fn bound(s: &str) -> Option<f64> {
+        let s = s.replace(' ', "").to_ascii_lowercase();
+        let (sign, number) = match s.strip_prefix('-') {
+            Some(number) => (-1., number),
+            None => (1., s.trim_start_matches('+')),
+        };
+        let value = match number {
+            "pi" => PI,
+            "2pi" | "2*pi" | "twopi" => 2. * PI,
+            "pi/2" => PI / 2.,
+            "pi/4" => PI / 4.,
+            _ => number.parse().ok()?,
+        };
+        value.is_finite().then_some(sign * value)
     }
 
-    let beg = s.rfind('[');
+    // A dimension may precede the range, as in [n][-1,1,12].
+    let range = title
+        .split('[')
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(inside, _)| inside))
+        .find_map(|inside| {
+            let mut values = inside.split(',');
+            let xmin = bound(values.next()?)?;
+            let xmax = bound(values.next()?)?;
+            let bits = values
+                .next()
+                .and_then(|bits| bits.trim().parse::<u32>().ok())
+                .filter(|bits| (2..=32).contains(bits))
+                .unwrap_or(32);
+            values.next().is_none().then_some((xmin, xmax, bits))
+        });
 
-    if beg.is_none() {
-        return (xmin, xmax, factor);
+    match range {
+        Some((xmin, xmax, bits)) if xmin < xmax => {
+            let scale = if bits == 32 { u32::MAX } else { 1 << bits };
+            (xmin, xmax, f64::from(scale) / (xmax - xmin))
+        }
+        Some((_, xmax, bits)) if bits < 15 => (f64::from(bits) + 0.1, xmax, 0.),
+        Some((xmin, xmax, _)) => (xmin, xmax, 0.),
+        None => (0., 0., 0.),
     }
-
-    let beg = beg.unwrap();
-
-    if beg > 0 {
-        todo!()
-    }
-
-    let end = s.rfind(']');
-
-    if end.is_none() {
-        return (xmin, xmax, factor);
-    }
-
-    let end = end.unwrap();
-
-    let s = &s[beg + 1..end];
-
-    if s.rfind(',').is_none() {
-        return (xmin, xmax, factor);
-    }
-
-    todo!()
-
-    // return (xmin, xmax, factor);
 }
 
 #[derive(Default, Debug, Clone)]

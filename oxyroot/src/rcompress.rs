@@ -1,6 +1,8 @@
 use flate2::read::ZlibDecoder;
+#[cfg(feature = "native-compression")]
 use lz4::block::decompress_to_buffer as LZ4_decompress_to_buffer;
-use std::io::Read;
+use std::io::{Read, Write};
+#[cfg(feature = "native-compression")]
 use xz2::read::XzDecoder;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -24,7 +26,6 @@ const HEADER_SIZE: usize = 9;
 // - the size of the compressed data
 // where each size is saved on 3 bytes, the maximal size
 // of each block can not be bigger than 16Mb.
-#[allow(dead_code)]
 const K_MAX_COMPRESSED_BLOCK_SIZE: usize = 0xffffff;
 
 #[allow(dead_code)]
@@ -54,61 +55,43 @@ fn kind_of(buf: &[u8]) -> Kind {
     }
 }
 
-pub fn decompress(dst: &mut [u8], mut src: &[u8]) -> Result<usize> {
-    let _beg = 0;
-    let mut end = 0;
-    let buflen = dst.len() as i64;
-    let mut hdr = [0_u8; HEADER_SIZE];
-
-    // let mut v =
-
-    while end < buflen {
-        // let src = src.as_mut();
-        src.read_exact(&mut hdr)?;
-        // let _ = src.read_exact(dst)?;
-        // let _ = src.read_exact(dst)?;
-
-        let _srcsz = hdr[3] as i64 | (hdr[4] as i64) << 8 | (hdr[5] as i64) << 16;
-        let tgtsz = hdr[6] as i64 | (hdr[7] as i64) << 8 | (hdr[8] as i64) << 16;
-        // let tgtsz = hdr[6]) | int64(hdr[7])<<8 | int64(hdr[8])<<16
-        end += tgtsz;
-
-        match kind_of(hdr.as_ref()) {
-            Kind::Inherit => {
-                unimplemented!()
-            }
-            Kind::UseGlobal => {
-                unimplemented!()
-            }
-
-            Kind::Zlib => {
-                let mut d = ZlibDecoder::new(src);
-                d.read_exact(dst.as_mut())?;
-                return Ok(0);
-            }
-            Kind::Lzma => {
-                let mut d = XzDecoder::new(src);
-                d.read_exact(dst.as_mut())?;
-            }
-            Kind::OldCompression => {
-                unimplemented!()
-            }
-            Kind::LZ4 => {
-                LZ4_decompress_to_buffer(&src[8..], Some(dst.len() as i32), dst)?;
-                return Ok(0);
-                // let mut d = LZ4Decoder::new(src)?;
-                // d.read_exact(dst.as_mut())?;
-            }
-            Kind::Zstd => {
-                unimplemented!()
-            }
-            Kind::UndefinedCompression => {
-                unimplemented!()
-            }
+pub fn decompress(mut dst: &mut [u8], mut src: &[u8]) -> Result<usize> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let output_size = dst.len();
+    while !dst.is_empty() {
+        let mut header = [0u8; HEADER_SIZE];
+        src.read_exact(&mut header)?;
+        let source_size = u32::from_le_bytes([header[3], header[4], header[5], 0]) as usize;
+        let target_size = u32::from_le_bytes([header[6], header[7], header[8], 0]) as usize;
+        if source_size == 0
+            || target_size == 0
+            || source_size > src.len()
+            || target_size > dst.len()
+        {
+            return Err(invalid("Invalid ROOT compression block length").into());
         }
+        let (compressed, rest) = src.split_at(source_size);
+        let (output, remaining) = dst.split_at_mut(target_size);
+        match kind_of(&header) {
+            Kind::Zlib => ZlibDecoder::new(compressed).read_exact(output)?,
+            #[cfg(feature = "native-compression")]
+            Kind::Lzma => XzDecoder::new(compressed).read_exact(output)?,
+            #[cfg(feature = "native-compression")]
+            Kind::LZ4 => {
+                let data = compressed
+                    .get(8..)
+                    .ok_or_else(|| invalid("Missing ROOT LZ4 checksum"))?;
+                let length = LZ4_decompress_to_buffer(data, Some(target_size as i32), output)?;
+                if length != target_size {
+                    return Err(invalid("Unexpected ROOT LZ4 output length").into());
+                }
+            }
+            _ => return Err(invalid("Unsupported ROOT compression block").into()),
+        }
+        src = rest;
+        dst = remaining;
     }
-
-    Ok(0)
+    Ok(output_size)
 }
 
 fn root_compress_algo_level(algo: i32) -> (Kind, i32) {
@@ -127,24 +110,29 @@ fn root_compress_algo_level(algo: i32) -> (Kind, i32) {
 }
 
 pub fn compress(src: Vec<u8>, compression: i32) -> Result<Vec<u8>> {
-    assert_eq!(compression, 1);
-
     let (kind, level) = root_compress_algo_level(compression);
-
-    if kind == Kind::UseGlobal || level == 0 || src.len() < 512 {
-        // no compression
-        // let mut dst = Vec::new();
-        //std::io::copy(src, &mut dst)?;
+    if kind == Kind::UseGlobal
+        || level == 0
+        || src.len() < 512
+        || src.len() > K_MAX_COMPRESSED_BLOCK_SIZE
+    {
         return Ok(src);
     }
-
-    unimplemented!();
-
-    // let mut dst = Vec::new();
-    // {
-    //     let mut w = flate2::write::ZlibEncoder::new(&mut dst, flate2::Compression::default());
-    //     std::io::copy(&mut src, &mut w)?;
-    // }
-    //
-    // Ok(dst)
+    if kind != Kind::Zlib || !(1..=9).contains(&level) {
+        return Err(std::io::Error::other("Unsupported ROOT compression setting").into());
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(
+        vec![0u8; HEADER_SIZE],
+        flate2::Compression::new(level as u32),
+    );
+    encoder.write_all(&src)?;
+    let mut compressed = encoder.finish()?;
+    if compressed.len() >= src.len() {
+        return Ok(src);
+    }
+    let compressed_size = (compressed.len() - HEADER_SIZE) as u32;
+    compressed[..3].copy_from_slice(b"ZL\x08");
+    compressed[3..6].copy_from_slice(&compressed_size.to_le_bytes()[..3]);
+    compressed[6..9].copy_from_slice(&(src.len() as u32).to_le_bytes()[..3]);
+    Ok(compressed)
 }

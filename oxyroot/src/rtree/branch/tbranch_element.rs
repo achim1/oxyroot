@@ -62,6 +62,19 @@ impl TBranchElement {
         }
     }
 
+    pub(crate) fn new_object(
+        class_name: String,
+        version: i16,
+        checksum: u32,
+        branch: TBranch,
+    ) -> Self {
+        Self {
+            clsver: version,
+            chksum: checksum as i32,
+            ..Self::new(class_name, branch)
+        }
+    }
+
     pub fn streamer_type(&self) -> i32 {
         self.stype
     }
@@ -87,7 +100,7 @@ impl TBranchElement {
     }
 
     pub(crate) fn streamer(&self) -> Option<&Streamer> {
-        let streamer = self.branch.sinfos.as_ref().unwrap().get(self.class_name());
+        let streamer = self.branch.sinfos.as_ref()?.get(self.class_name());
 
         let element = match streamer {
             None => None,
@@ -108,23 +121,16 @@ impl TBranchElement {
 
     fn _item_type_name(&self) -> String {
         if !self.branch.branches().is_empty() {
-            if let Some(true) = self.is_top_level() {
-                if !self.class_name.is_empty() {
-                    return self.class_name.to_string();
-                } else {
-                    todo!()
-                }
-            } else {
-                match self.streamer() {
-                    None => {
-                        todo!()
-                    }
-                    Some(streamer) => {
-                        return streamer.name().into();
-                        // trace!("current streamer = {:?}", streamer);
-                    }
-                }
+            if self.is_top_level() == Some(true) && !self.class_name.is_empty() {
+                return self.class_name.to_string();
             }
+            if let Some(streamer) = self.streamer() {
+                return match streamer {
+                    Streamer::Base(_) => streamer.name().to_owned(),
+                    _ => clean_type_name(streamer.item_type_name()),
+                };
+            }
+            return clean_type_name(self.class_name());
         } else if self.branch.leaves.len() == 1 {
             let leave = self.branch.leaves.first().unwrap();
             trace!("leave = {:?}", leave);
@@ -176,18 +182,15 @@ impl TBranchElement {
                             return "TString".to_string();
                         }
 
-                        if self.streamer_type() == EReadWrite::Stl || self.streamer_type() == -1 {
-                            match self.streamer() {
-                                None => {
-                                    return clean_type_name(self.class_name());
-                                }
-                                Some(s) => {
-                                    return clean_type_name(s.item_type_name());
-                                }
+                        match self.streamer() {
+                            Some(s) => clean_type_name(s.item_type_name()),
+                            None if self.streamer_type() == EReadWrite::Stl
+                                || self.streamer_type() == -1 =>
+                            {
+                                clean_type_name(self.class_name())
                             }
+                            None => format!("ROOT type {}", leaftype),
                         }
-
-                        todo!()
                     }
                     _ => {
                         panic!("Impossible to leaf like that");
@@ -288,8 +291,8 @@ impl TBranchElement {
 
                 let data: Vec<_> = byte_offsets
                     .map(|(start, stop)| {
-                        let b = &buf[*start as usize..*stop as usize];
-                        b.to_vec()
+                    let data = &buf[*start as usize..*stop as usize];
+                    ((*start + key_lenght) as u32, data.to_vec())
                     })
                     .collect();
 
@@ -407,8 +410,8 @@ impl TBranchElement {
 
                         let data: Vec<_> = byte_offsets
                             .map(|(start, stop)| {
-                                let b = &buf[*start as usize..*stop as usize];
-                                b.to_vec()
+                                let data = &buf[*start as usize..*stop as usize];
+                                ((*start + b.key().key_len()) as u32, data.to_vec())
                             })
                             .collect();
 

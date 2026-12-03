@@ -2,6 +2,7 @@ use crate::rdict::streamers::db::streamer_info;
 use crate::riofs::consts;
 use crate::rtree::tree::reader::ReaderTree;
 use crate::utils::is_cxx_builtin;
+use crate::Unmarshaler;
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -354,10 +355,139 @@ impl RootFile {
         let mut dir = self.dir().clone();
         dir.close(self)?;
         let _ = std::mem::replace(&mut self.dir, dir);
-        self.write_streamer_info()?;
+        if self.header.seek_info == 0 {
+            self.write_streamer_info()?;
+        }
         self.write_free_segments()?;
         self.write_header()?;
 
+        Ok(())
+    }
+
+    /// Copy the file's streamer list verbatim for custom object output.
+    /// The source list must cover every class serialized into the destination.
+    /// Install it before writing large trees so small-header keys remain
+    /// within range.
+    pub fn copy_streamers_from(&mut self, source: &RootFile) -> Result<()> {
+        if self.header.seek_info != 0 {
+            return Err(std::io::Error::other("Destination already has streamer metadata").into());
+        }
+        let buf = source.read_at(
+            source.header.seek_info as u64,
+            source.header.n_bytes_info as u64,
+        )?;
+        let key = RBuffer::new(&buf, 0).read_object_into::<Key>()?;
+        let mut reader = source.reader()?.clone();
+        let key = key.copy_payload_to(&mut reader, self)?;
+        self.header.seek_info = key.seek_key();
+        self.header.n_bytes_info = key.n_bytes();
+        Ok(())
+    }
+
+    /// Copy an independent object key such as a geometry. Trees and directories
+    /// contain pointers to other file records and require a different copy operation.
+    pub fn copy_object_key_from(&mut self, source: &RootFile, name: &str) -> Result<()> {
+        let key = source
+            .dir
+            .keys
+            .iter()
+            .filter(|key| key.name() == name)
+            .max_by_key(|key| key.cycle())
+            .ok_or_else(|| Error::ObjectNotInDirectory(name.to_owned()))?;
+        if matches!(
+            key.class_name(),
+            "TTree" | "TNtuple" | "TNtupleD" | "TDirectory" | "TDirectoryFile" | "TBasket"
+        ) || self.dir.keys.iter().any(|key| key.name() == name)
+        {
+            return Err(
+                std::io::Error::other("Cannot copy this key as an independent object").into(),
+            );
+        }
+        let key = key.copy_payload_to(&mut source.reader()?.clone(), self)?;
+        self.dir.keys.push(key);
+        Ok(())
+    }
+
+    /// Copy the latest cycle of a self-contained tree and its external baskets.
+    /// The tree's schema and entry bytes are preserved, including custom objects.
+    /// The caller must also install the source's streamer list before closing.
+    pub fn copy_tree_from(&mut self, source: &RootFile, name: &str) -> Result<()> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        let key = source
+            .dir
+            .keys
+            .iter()
+            .filter(|key| key.name() == name)
+            .max_by_key(|key| key.cycle())
+            .ok_or_else(|| Error::ObjectNotInDirectory(name.to_owned()))?;
+        if key.class_name() != "TTree" || self.dir.keys.iter().any(|key| key.name() == name) {
+            return Err(invalid("Expected a TTree and an unused destination key").into());
+        }
+        let mut reader = source.reader()?.clone();
+        let mut payload = key.bytes(&mut reader, None)?;
+        let mut tree = ReaderTree::default();
+        tree.unmarshal(&mut RBuffer::new(&payload, key.key_len() as u32))?;
+
+        for branch in tree.branches_r() {
+            let branch = branch.tbranch();
+            if !branch.fname.is_empty() || !branch.baskets.is_empty() {
+                return Err(invalid(
+                    "Trees with external files or embedded baskets are unsupported",
+                )
+                .into());
+            }
+            let count = usize::try_from(branch.write_basket)
+                .map_err(|_| invalid("Invalid basket count"))?;
+            if count == 0 {
+                continue;
+            }
+            let (table, width) = branch
+                .basket_seek_table
+                .ok_or_else(|| invalid("Missing basket seek table"))?;
+            let table = usize::try_from(table - i64::from(key.key_len()))
+                .map_err(|_| invalid("Invalid basket seek table offset"))?;
+            for index in 0..count {
+                let seek = *branch
+                    .basket_seek
+                    .get(index)
+                    .ok_or_else(|| invalid("Missing basket address"))?;
+                let size = *branch
+                    .basket_bytes
+                    .get(index)
+                    .ok_or_else(|| invalid("Missing basket size"))?;
+                if seek <= 0 || size <= 0 {
+                    return Err(invalid("Invalid basket location").into());
+                }
+                let bytes = reader.read_at(seek as u64, size as u64)?;
+                let basket = RBuffer::new(&bytes, 0).read_object_into::<Key>()?;
+                if basket.class_name() != "TBasket"
+                    || basket.seek_key() != seek
+                    || basket.n_bytes() != size
+                {
+                    return Err(invalid("Basket key does not match the seek table").into());
+                }
+                let moved = basket.copy_payload_to(&mut reader, self)?;
+                let start = table + index * width;
+                let slot = payload
+                    .get_mut(start..start + width)
+                    .ok_or_else(|| invalid("Basket seek slot outside tree payload"))?;
+                if width == 8 {
+                    if *slot != seek.to_be_bytes() {
+                        return Err(invalid("Unexpected 64-bit basket seek slot").into());
+                    }
+                    slot.copy_from_slice(&moved.seek_key().to_be_bytes());
+                } else {
+                    if *slot != (seek as i32).to_be_bytes() {
+                        return Err(invalid("Unexpected 32-bit basket seek slot").into());
+                    }
+                    let moved = i32::try_from(moved.seek_key())
+                        .map_err(|_| invalid("New basket address exceeds the 32-bit seek slot"))?;
+                    slot.copy_from_slice(&moved.to_be_bytes());
+                }
+            }
+        }
+        let key = key.relocate(&mut reader, self, payload)?;
+        self.dir.keys.push(key);
         Ok(())
     }
 
@@ -467,8 +597,11 @@ impl RootFile {
             panic!("self.spans.len()")
         }
         let blk = self.spans.vec().last_mut().unwrap();
-        if blk.last != kStartBigFile {
-            panic!("blk.last")
+        if pos >= blk.last {
+            // Keep a free span beyond the file end as ROOT does for large files.
+            blk.last = pos
+                .checked_add(1_000_000_000)
+                .ok_or_else(|| std::io::Error::other("ROOT file address overflow"))?;
         }
         blk.first = pos;
         Ok(())
@@ -891,6 +1024,7 @@ impl RootFile {
         // Ok(obj)
     }
 
+    /// Read the latest cycle of a tree, or request a specific cycle as `name;cycle`.
     pub fn get_tree(&mut self, name: &str) -> Result<ReaderTree> {
         let objet = self.get_object(name)?;
         let mut objet: ReaderTree = *objet.downcast::<ReaderTree>().expect("");
@@ -904,6 +1038,15 @@ impl RootFile {
         self.dir.keys().iter().map(|e| e.name())
     }
 
+    /// Checksum of the file's streamer for this exact class and version.
+    pub fn streamer_checksum(&self, class: &str, version: i32) -> Option<u32> {
+        self.sinfos
+            .list()
+            .iter()
+            .find(|info| info.name() == class && info.clsver() == version)
+            .map(StreamerInfo::checksum)
+    }
+
     pub fn keys(&self) -> Vec<Key> {
         self.dir.keys().clone()
     }
@@ -915,7 +1058,7 @@ impl RootFile {
     }
 
     pub(crate) fn is_big_file(&self) -> bool {
-        self.end() > consts::kStartBigFile
+        self.end() >= consts::kStartBigFile
     }
 
     fn title(&self) -> &str {
@@ -923,6 +1066,19 @@ impl RootFile {
     }
     pub fn compression(&self) -> i32 {
         self.header.compression()
+    }
+
+    /// Use zlib at the given level for keys subsequently written to this file.
+    /// Level zero disables compression.
+    pub fn set_zlib_compression(&mut self, level: u8) -> Result<()> {
+        self.writer()?;
+        if level > 9 {
+            return Err(
+                std::io::Error::other("Zlib compression level must be between 0 and 9").into(),
+            );
+        }
+        self.header.compression = 100 + i32::from(level);
+        Ok(())
     }
 }
 

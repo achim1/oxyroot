@@ -7,6 +7,24 @@ use crate::rtree::tree::base::Tree;
 use crate::rtree::tree::tio_features::TioFeatures;
 use crate::{rbase, rvers, Marshaler, Named, Object, RootFile};
 use log::trace;
+use std::rc::Rc;
+
+struct RawObject<T, F> {
+    value: T,
+    encode: Rc<F>,
+}
+
+impl<T, F> Marshaler for RawObject<T, F>
+where
+    F: Fn(&T, u32) -> std::io::Result<Vec<u8>>,
+{
+    fn marshal(&self, buffer: &mut WBuffer) -> crate::rbytes::Result<i64> {
+        let bytes = (self.encode)(&self.value, u32::try_from(buffer.pos())?)
+            .map_err(|error| crate::rbytes::Error::Misc(error.to_string()))?;
+        buffer.write_array_u8(&bytes)?;
+        Ok(bytes.len() as i64)
+    }
+}
 
 /// Write only Rust equivalent of [`TTree`](https://root.cern/doc/master/classTTree.html)
 ///
@@ -103,6 +121,35 @@ impl WriterTree {
         let it = provider.map(|x| Box::new(x) as Box<dyn Marshaler>);
         let wbranchwb = WBranch::new::<T>(name.as_ref(), it, self);
         self.tree.branches.push(wbranchwb);
+    }
+
+    /// Write an unsplit class branch from encoded object entries.
+    ///
+    /// The callback receives the entry position relative to the basket key.
+    /// The destination must receive matching class metadata via
+    /// [RootFile::copy_streamers_from] before it is closed.
+    pub fn new_object_branch<T, F>(
+        &mut self,
+        name: &str,
+        class: &str,
+        version: i16,
+        checksum: u32,
+        entries: impl Iterator<Item = T> + 'static,
+        encode: F,
+    ) where
+        T: 'static,
+        F: Fn(&T, u32) -> std::io::Result<Vec<u8>> + 'static,
+    {
+        let encode = Rc::new(encode);
+        let entries = entries.map(move |value| {
+            Box::new(RawObject {
+                value,
+                encode: encode.clone(),
+            }) as Box<dyn Marshaler>
+        });
+        self.tree.branches.push(WBranch::new_object(
+            name, class, version, checksum, entries, self,
+        ));
     }
 
     /// Effectively write the tree to the file.

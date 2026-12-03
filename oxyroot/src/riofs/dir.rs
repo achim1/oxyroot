@@ -269,6 +269,9 @@ impl TDirectoryFile {
 
     fn write_header(&mut self, file: &mut RootFile) -> Result<()> {
         self.mtime = utils::now();
+        if file.is_big_file() && !self.is_big_file() {
+            self.dir.rvers += 1000;
+        }
 
         let n_bytes = Self::record_size(file.version()) as i32;
         trace!(";TDirectoryFile.write_header.n_bytes:{:?}", n_bytes);
@@ -303,36 +306,15 @@ impl TDirectoryFile {
         trace!("get_object, name = {}", name);
         trace!("self.keys.len = {}", self.keys.len());
 
-        let mut keys = self
+        let key = self
             .keys
             .iter()
-            .filter(|k| {
-                if k.name() == name {
-                    if cycle != 9999 {
-                        todo!();
-                    }
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let key = match keys.len() {
-            0 => {
-                return Err(Error::KeyNotInFile {
-                    key: name.to_string(),
-                    file: file.to_string(),
-                })
-            }
-            1 => keys.remove(0),
-            _ => {
-                keys.sort_by_key(|k| k.cycle());
-                keys[keys.len() - 1]
-
-                // unimplemented!()
-            }
-        };
+            .filter(|k| k.name() == name && cycle.map_or(true, |cycle| k.cycle() == cycle))
+            .max_by_key(|k| k.cycle())
+            .ok_or_else(|| Error::KeyNotInFile {
+                key: namecycle.to_string(),
+                file: file.to_string(),
+            })?;
 
         let obj = key.object(file, ctx)?;
 

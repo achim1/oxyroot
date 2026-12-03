@@ -32,21 +32,12 @@ impl WBasket {
         trace!(";WBranch.write.wbasket.update.{beg}.offset:{:?}", offset);
         let b = &mut self.basket;
         if !b.offsets().is_empty() {
-            if b.nev_buf + 1 >= b.nev_size {
-                let mut nev_size = 10;
-                if nev_size < 2 * b.nev_size {
-                    nev_size = 2 * b.nev_size;
-                }
-                b.nev_size = nev_size;
-                let mut delta = b.offsets().len() as i32 - nev_size;
-                if delta < 0 {
-                    delta = -delta;
-                }
-                for _ in 0..delta {
-                    b.offsets.push(0);
-                }
+            let index = b.nev_buf as usize;
+            if index >= b.offsets.len() {
+                b.offsets.resize(b.offsets.len() * 2, 0);
+                b.nev_size = b.offsets.len() as i32;
             }
-            b.offsets[b.nev_buf as usize] = offset as i32;
+            b.offsets[index] = offset as i32;
         }
         self.basket.nev_buf += 1;
         trace!(

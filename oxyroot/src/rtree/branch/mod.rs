@@ -20,7 +20,7 @@ use std::marker::PhantomData;
 
 pub(crate) enum BranchChunks {
     RegularSized((i32, i32, Vec<u8>)),
-    IrregularSized((i32, Vec<Vec<u8>>, i32)), // _,_, header_bytes
+    IrregularSized((i32, Vec<(u32, Vec<u8>)>, i32)), // entry count, (key-relative offset, bytes), header bytes
 }
 
 /// Rust equivalent of [`TBranch`](https://root.cern/doc/master/classTBranch.html)
@@ -213,7 +213,7 @@ impl Branch {
 
                             data_chuncked
                                 .iter()
-                                .map(|buf| {
+                                .map(|(offset, buf)| {
                                     trace!("buf = {:?}", buf);
                                     // if buf.is_empty() {
                                     //     return T::default();
@@ -225,6 +225,7 @@ impl Branch {
                                     );
 
                                     let mut r = RBuffer::new(buf, 0);
+                                    r.set_basket_offset(*offset);
                                     r.set_skip_header(Some(header_bytes));
 
                                     func(&mut r)

@@ -131,7 +131,8 @@ pub(crate) fn header_bytes_from_type(
         } else {
             return 0;
         }
-    } else if ty == EReadWrite::TString {
+    } else if ty == EReadWrite::TString || ty == EReadWrite::Object {
+        // A streamed object consumes its own header in its Unmarshaler.
         return 0;
     } else if ty == EReadWrite::Stl {
         return 6;

@@ -61,8 +61,10 @@ pub struct TBranch {
     pub(crate) basket_entry: Vec<i64>,
     /// addresses of baskets on file
     pub(crate) basket_seek: Vec<i64>,
+    /// Key-relative position and element width of the on-disk seek table.
+    pub(crate) basket_seek_table: Option<(i64, usize)>,
     /// named of file where buffers are stored (empty if in same file as TREE header)
-    fname: String,
+    pub(crate) fname: String,
 
     reader: Option<RootFileReader>,
     pub(crate) sinfos: Option<RootFileStreamerInfoContext>,
@@ -252,8 +254,8 @@ impl TBranch {
                                     byte_offsets.iter().zip(byte_offsets.iter().skip(1));
                                 let data: Vec<_> = byte_offsets
                                     .map(|(start, stop)| {
-                                        let b = &buf[*start as usize..*stop as usize];
-                                        b.to_vec()
+                                        let data = &buf[*start as usize..*stop as usize];
+                                        ((*start + b.key().key_len()) as u32, data.to_vec())
                                     })
                                     .collect();
                                 BranchChunks::IrregularSized((n, data, 0))
@@ -448,6 +450,7 @@ impl Unmarshaler for TBranch {
 
             {
                 let _ = r.read_i8()?;
+                self.basket_seek_table = Some((r.pos(), 8));
                 let mut b = vec![0_i64; self.max_baskets as usize];
                 r.read_array_i64(b.as_mut_slice())?;
 
@@ -604,7 +607,9 @@ impl Unmarshaler for TBranch {
                 r.pos()
             );
             {
-                match r.read_i8()? {
+                let seek_marker = r.read_i8()?;
+                self.basket_seek_table = Some((r.pos(), if seek_marker == 2 { 8 } else { 4 }));
+                match seek_marker {
                     2 => {
                         let mut b = vec![0_i64; self.max_baskets as usize];
                         r.read_array_i64(b.as_mut_slice())?;

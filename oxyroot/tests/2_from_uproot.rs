@@ -134,6 +134,29 @@ fn open_tree_with_string() -> Result<()> {
 }
 
 #[test]
+fn split_entries_keep_basket_positions() -> Result<()> {
+    let tree = RootFile::open("examples/from_uproot/data/small-evnt-tree-fullsplit.root")?
+        .get_tree("tree")?;
+    let branch = tree.branch("Beg").unwrap();
+    let entries = branch
+        .get_basket(|buffer| -> Result<_> {
+            let start = buffer.basket_position().unwrap();
+            assert_eq!(buffer.pos(), 0);
+            let value = buffer.read_string()?.to_owned();
+            assert_eq!(buffer.basket_position(), Some(start + 8));
+            Ok((start, value))
+        })
+        .take(2)
+        .collect::<Result<Vec<_>>>()?;
+
+    assert!(entries[0].0 > 0);
+    assert_eq!(entries[1].0, entries[0].0 + 8);
+    assert_eq!(entries[0].1, "beg-000");
+    assert_eq!(entries[1].1, "beg-001");
+    Ok(())
+}
+
+#[test]
 fn open_tree_with_stl_string() -> Result<()> {
     let s = "examples/from_uproot/data/small-evnt-tree-fullsplit.root";
 

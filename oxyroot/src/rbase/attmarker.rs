@@ -27,13 +27,8 @@ impl Unmarshaler for AttMarker {
     fn unmarshal(&mut self, r: &mut RBuffer) -> crate::rbytes::Result<()> {
         let hdr = r.read_header(self.class())?;
 
-        if hdr.vers > rvers::ATT_MARKER {
-            return Err(crate::rbytes::Error::VersionTooHigh {
-                class: self.class().into(),
-                version_read: hdr.vers,
-                max_expected: rvers::ATT_MARKER,
-            });
-        }
+        // v3 retains the v2 field layout and can use the same decoder.
+        crate::rbytes::ensure_maximum_supported_version(hdr.vers, 3, self.class())?;
 
         self.color = Color::from_i16(r.read_i16()?);
 
@@ -62,3 +57,26 @@ impl RVersioner for AttMarker {
 }
 
 factory_all_for_register_impl!(AttMarker, "TAttMarker");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_marker_v3_with_the_v2_layout() -> crate::rbytes::Result<()> {
+        let mut buffer = WBuffer::new(0);
+        let header = buffer.write_header("TAttMarker", 3)?;
+        buffer.write_i16(6)?;
+        buffer.write_i16(21)?;
+        buffer.write_f32(1.5)?;
+        buffer.set_header(header)?;
+
+        let mut reader = RBuffer::new(buffer.p(), 0);
+        let marker: AttMarker = reader.read_object_into()?;
+        assert_eq!(marker.color.to_i16(), 6);
+        assert_eq!(marker.style, 21);
+        assert_eq!(marker.width, 1.5);
+        assert!(reader.is_empty());
+        Ok(())
+    }
+}

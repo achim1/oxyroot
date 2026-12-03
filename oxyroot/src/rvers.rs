@@ -69,6 +69,8 @@ pub const OBJ_ARRAY: i16 = 3;
 // SeqCollection            = 0  // ROOT version for TSeqCollection
 /// ROOT version for TStreamerInfo
 pub const STREAMER_INFO: i16 = 9;
+// ROOT 6.40 writes v10 with the same on-disk fields. Keep writing v9.
+pub const STREAMER_INFO_READ_MAX: i16 = 10;
 /// ROOT version for TStreamerElement
 pub const STREAMER_ELEMENT: i16 = 4;
 /// ROOT version for TStreamerBase

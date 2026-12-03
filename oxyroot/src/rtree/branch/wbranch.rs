@@ -1,6 +1,6 @@
 use crate::rbytes::wbuffer::WBuffer;
-use crate::rbytes::{Marshaler, MarshallerKind, RVersioner};
-use crate::rdict::streamers::make_streamer_for_marshaler_type;
+use crate::rbytes::{Marshaler, MarshallerKind, MarshallerKindStd, RVersioner};
+use crate::rdict::streamers::vector_branch_type;
 use crate::rtree::basket::Basket;
 use crate::rtree::branch::tbranch::{DEFAULT_BASKET_SIZE, DEFAULT_MAX_BASKETS};
 use crate::rtree::branch::{TBranch, TBranchElement};
@@ -18,6 +18,7 @@ where
     branch: Branch,
     iterator: Box<dyn Iterator<Item = T>>,
     basket: Option<WBasket>,
+    raw_object: bool,
 }
 
 impl<T> WBranch<T>
@@ -74,12 +75,15 @@ where
         let branch = match U::kind() {
             MarshallerKind::Primitive => Branch::Base(tbanch),
 
-            MarshallerKind::Slice { .. } => {
+            MarshallerKind::Slice {
+                std: MarshallerKindStd::Vector { class_name },
+            } => {
                 tbanch.entry_offset_len = 1000;
-                let class_name = U::class_name();
-                trace!(";WBranch.new.class_name:{:?}", U::class_name());
-                let streamer = make_streamer_for_marshaler_type::<U>();
-                tree.add_streamer(streamer);
+                let (class_name, streamer) = vector_branch_type::<U>(&class_name);
+                trace!(";WBranch.new.class_name:{:?}", class_name);
+                if let Some(streamer) = streamer {
+                    tree.add_streamer(streamer);
+                }
 
                 let branch = TBranchElement::new(class_name, tbanch);
 
@@ -101,11 +105,38 @@ where
             branch,
             iterator: Box::new(it),
             basket: None,
+            raw_object: false,
         };
         // branch.basket = Some(branch.create_new_basket(tree, None));
         branch.branch.tbranch_mut().leaves.push(leaf);
         trace!("WBranch.new.branch:{:?}", branch);
         branch
+    }
+
+    pub(crate) fn new_object(
+        name: &str,
+        class: &str,
+        version: i16,
+        checksum: u32,
+        iterator: impl Iterator<Item = T> + 'static,
+        tree: &WriterTree,
+    ) -> Self {
+        let mut branch = TBranch::new(name.to_owned());
+        branch.named.title = name.to_owned();
+        branch.basket_size = 1024 * 1024;
+        branch.max_baskets = DEFAULT_MAX_BASKETS;
+        branch.basket_entry.push(0);
+        branch.iobits = tree.iobits();
+        branch.entry_offset_len = 1000;
+        branch.leaves.push(Leaf::new_object(name));
+        Self {
+            branch: Branch::Element(TBranchElement::new_object(
+                class.to_owned(), version, checksum, branch,
+            )),
+            iterator: Box::new(iterator),
+            basket: None,
+            raw_object: true,
+        }
     }
 
     pub fn write(
@@ -137,15 +168,23 @@ where
 
                 assert_eq!(tbranch.leaves.len(), 1);
 
-                for leave in tbranch.leaves.iter_mut() {
-                    leave.write_to_buffer(&mut basket.wbuf, &item)?;
+                if self.raw_object {
+                    let base = basket.basket.key().key_len() as usize + sz_old;
+                    // Raw entries need the basket-relative origin for ROOT object tags.
+                    let mut entry = WBuffer::new(u32::try_from(base).map_err(crate::rbytes::Error::from)?);
+                    item.marshal(&mut entry)?;
+                    basket.wbuf.write_array_u8(entry.p())?;
+                } else {
+                    for leave in tbranch.leaves.iter_mut() {
+                        leave.write_to_buffer(&mut basket.wbuf, &item)?;
+                    }
                 }
 
                 // basket.wbuf.write_object(&item).unwrap();
                 let sz_new = basket.wbuf.len();
                 trace!(";WBranch.write.{ident}.sz_new:{:?}", sz_new);
                 let n = (sz_new - sz_old) as i32;
-                if n > basket.basket.nev_size {
+                if basket.basket.offsets().is_empty() && n > basket.basket.nev_size {
                     basket.basket.nev_size = n;
                 }
 
@@ -186,6 +225,9 @@ where
     pub(crate) fn flush(&mut self, file: &mut RootFile) -> crate::riofs::Result<()> {
         trace!(";WBranch.flush.call:{:?}", true);
         let basket = self.basket.as_mut().unwrap();
+        if self.raw_object && file.is_big_file() && basket.basket.key().rvers() <= 1000 {
+            return Err(std::io::Error::other("Raw object basket key size changed before writing").into());
+        }
         let b = basket.write_to_file(file)?;
         trace!(";WBranch.flush.basket_bytes_writter:{:?}", b);
         let BasketBytesWritten {

@@ -1,16 +1,30 @@
 use crate::riofs::Error;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 
-pub fn decode_name_cycle(namecycle: &str) -> Result<(&str, u16), Error> {
-    let toks: Vec<_> = namecycle.split(';').collect();
-
-    match toks.len() {
-        1 => Ok((toks[0], 9999)),
-        2 => {
-            unimplemented!()
-        }
-
+pub fn decode_name_cycle(namecycle: &str) -> Result<(&str, Option<i32>), Error> {
+    let Some((name, cycle)) = namecycle.split_once(';') else {
+        return Ok((namecycle, None));
+    };
+    // ROOT uses 9999 to request the latest cycle.
+    match cycle.parse::<i16>() {
+        Ok(9999) => Ok((name, None)),
+        Ok(cycle) if cycle > 0 => Ok((name, Some(i32::from(cycle)))),
         _ => Err(Error::CantDecodeNameCycle(namecycle.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_explicit_and_latest_cycles() -> Result<(), Error> {
+        assert_eq!(decode_name_cycle("tree")?, ("tree", None));
+        assert_eq!(decode_name_cycle("tree;9999")?, ("tree", None));
+        assert_eq!(decode_name_cycle("tree;2")?, ("tree", Some(2)));
+        assert!(decode_name_cycle("tree;").is_err());
+        assert!(decode_name_cycle("tree;2;3").is_err());
+        Ok(())
     }
 }
 
